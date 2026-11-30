@@ -21,9 +21,9 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", http.FileServer(http.Dir(".")))))
-	mux.HandleFunc("/healthz", handlerReadiness)
-	mux.HandleFunc("/metrics", apiCfg.handlerMetrics)
-	mux.HandleFunc("/reset", apiCfg.handlerReset)
+	mux.HandleFunc("GET /api/healthz", handlerReadiness)
+	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerMetrics)
+	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
 
 	var srv http.Server
 	srv.Addr = ":8080"
@@ -42,8 +42,8 @@ func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 	})
 }
 
-func writeText(w http.ResponseWriter, status int, body string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+func writeText(w http.ResponseWriter, status int, body, contentType string) {
+	w.Header().Set("Content-Type", contentType+"; charset=utf-8")
 	w.WriteHeader(status)
 	if _, err := io.WriteString(w, body); err != nil {
 		log.Printf("write response: %v", err)
@@ -51,14 +51,21 @@ func writeText(w http.ResponseWriter, status int, body string) {
 }
 
 func handlerReadiness(w http.ResponseWriter, r *http.Request) {
-	writeText(w, http.StatusOK, http.StatusText(http.StatusOK))
+	writeText(w, http.StatusOK, http.StatusText(http.StatusOK), "text/plain")
 }
 
 func (cfg *apiConfig) handlerMetrics(w http.ResponseWriter, r *http.Request) {
-	writeText(w, http.StatusOK, fmt.Sprintf("Hits: %d", cfg.fileserverHits.Load()))
+	writeText(w, http.StatusOK, fmt.Sprintf(`<html>
+  		<body>
+    		<h1>Welcome, Chirpy Admin</h1>
+    		<p>Chirpy has been visited %d times!</p>
+  		</body>
+	</html>`,
+		cfg.fileserverHits.Load()),
+		"text/html")
 }
 
 func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 	cfg.fileserverHits.Store(0)
-	writeText(w, http.StatusOK, "Hits reset to 0")
+	writeText(w, http.StatusOK, "Hits reset to 0", "text/plain")
 }
