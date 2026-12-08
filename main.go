@@ -1,24 +1,71 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"rafael0rueda/chirpy/internal/database"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/joho/godotenv"
+
+	_ "github.com/lib/pq"
 )
 
 type apiConfig struct {
 	fileserverHits atomic.Int32
+	database       *database.Queries
+	platform       string
+}
+
+type User struct {
+	ID        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Email     string    `json:"email"`
+}
+
+type Chirp struct {
+	ID        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Body      string    `json:"body"`
+	User_id   uuid.UUID `json:"user_id"`
 }
 
 func main() {
+	err := godotenv.Load()
+	if err != nil {
+		log.Fatal("Error loading .env file")
+	}
+
+	dbURL := os.Getenv("DB_URL")
+
+	db, err := sql.Open("postgres", dbURL)
+	if err != nil {
+		log.Fatal("Database conection error")
+	}
+
+	dbQueries := database.New(db)
+
+	platform := os.Getenv("PLATFORM")
+	if platform == "" {
+		log.Fatal("Platform must be set")
+	}
 
 	apiCfg := apiConfig{
 		fileserverHits: atomic.Int32{},
+		database:       dbQueries,
+		platform:       platform,
 	}
 
 	mux := http.NewServeMux()
@@ -28,6 +75,9 @@ func main() {
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerMetrics)
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
 	mux.HandleFunc("POST /api/validate_chirp", handlerJSON)
+	mux.HandleFunc("POST /api/users", apiCfg.handlerUserCreate)
+	mux.HandleFunc("POST /api/chirps", apiCfg.handlerCreateChirps)
+	mux.HandleFunc("GET /api/chirps", apiCfg.handlerGetAllChirpys)
 
 	var srv http.Server
 	srv.Addr = ":8080"
@@ -37,6 +87,84 @@ func main() {
 		log.Fatalf("Server error: %v", err)
 	}
 
+}
+
+func (cfg *apiConfig) handlerUserCreate(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Email string `json:"email"`
+	}
+	type response struct {
+		User
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	err := decoder.Decode(&params)
+	if err != nil {
+		respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Error decoding messages: %v", err))
+		return
+	}
+
+	user, err := cfg.database.CreateUser(r.Context(), params.Email)
+	if err != nil {
+		respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Error could not created user: %v", err))
+		return
+	}
+
+	respondWithJSON(w, http.StatusCreated, response{
+		User: User{
+			ID:        user.ID,
+			CreatedAt: user.CreatedAt,
+			UpdatedAt: user.UpdatedAt,
+			Email:     user.Email,
+		},
+	})
+}
+
+func (cfg *apiConfig) handlerCreateChirps(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Body   string    `json:"body"`
+		UserId uuid.UUID `json:"user_id"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	err := decoder.Decode(&params)
+	if err != nil {
+		respondWithError(w, 500, fmt.Sprintf("Error decoding messages: %v", err))
+		return
+	}
+
+	if len(params.Body) > 140 {
+		respondWithError(w, 400, "Chirp is too long")
+		return
+	}
+
+	type response struct {
+		Chirp
+	}
+
+	valid_body := cleanMessage(params.Body)
+
+	dbArgs := database.CreateChirpsParams{
+		Body:   valid_body,
+		UserID: params.UserId,
+	}
+
+	chirp, err := cfg.database.CreateChirps(r.Context(), dbArgs)
+	if err != nil {
+		respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Error could not created chirp: %v", err))
+	}
+
+	payload := response{Chirp: Chirp{
+		ID:        chirp.ID,
+		CreatedAt: chirp.CreatedAt,
+		UpdatedAt: chirp.UpdatedAt,
+		Body:      chirp.Body,
+		User_id:   chirp.UserID,
+	}}
+
+	respondWithJSON(w, http.StatusCreated, payload)
 }
 
 func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
@@ -69,7 +197,40 @@ func (cfg *apiConfig) handlerMetrics(w http.ResponseWriter, r *http.Request) {
 		"text/html")
 }
 
+func (cfg *apiConfig) handlerGetAllChirpys(w http.ResponseWriter, r *http.Request) {
+	allChirps, err := cfg.database.GetAllChirps(r.Context())
+	if err != nil {
+		writeText(w, http.StatusInternalServerError, "Fail to get info from database: "+err.Error(), "text/plain")
+		return
+	}
+
+	var AllChirps []Chirp
+
+	for _, chirp := range allChirps {
+		var temp Chirp
+		temp.ID = chirp.ID
+		temp.CreatedAt = chirp.CreatedAt
+		temp.UpdatedAt = chirp.UpdatedAt
+		temp.Body = chirp.Body
+		temp.User_id = chirp.UserID
+
+		AllChirps = append(AllChirps, temp)
+	}
+	respondWithJSON(w, http.StatusOK, AllChirps)
+}
+
 func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
+	if cfg.platform != "dev" {
+		writeText(w, http.StatusForbidden, "Reset not allowed", "text/plain")
+		return
+	}
+
+	err := cfg.database.Reset(r.Context())
+	if err != nil {
+		writeText(w, http.StatusInternalServerError, "Fail to reset the database: "+err.Error(), "text/plain")
+		return
+	}
+
 	cfg.fileserverHits.Store(0)
 	writeText(w, http.StatusOK, "Hits reset to 0", "text/plain")
 }
