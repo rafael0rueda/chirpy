@@ -78,6 +78,7 @@ func main() {
 	mux.HandleFunc("POST /api/users", apiCfg.handlerUserCreate)
 	mux.HandleFunc("POST /api/chirps", apiCfg.handlerCreateChirps)
 	mux.HandleFunc("GET /api/chirps", apiCfg.handlerGetAllChirpys)
+	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.handlerGetChirpy)
 
 	var srv http.Server
 	srv.Addr = ":8080"
@@ -217,6 +218,29 @@ func (cfg *apiConfig) handlerGetAllChirpys(w http.ResponseWriter, r *http.Reques
 		AllChirps = append(AllChirps, temp)
 	}
 	respondWithJSON(w, http.StatusOK, AllChirps)
+}
+
+func (cfg *apiConfig) handlerGetChirpy(w http.ResponseWriter, r *http.Request) {
+	userId, err := uuid.Parse(r.PathValue("chirpID"))
+	if err != nil {
+		writeText(w, http.StatusBadRequest, "Invalid user ID: "+err.Error(), "text/plain")
+		return
+	}
+	chirp, err := cfg.database.GetChirps(r.Context(), userId)
+	if err != nil {
+		writeText(w, http.StatusNotFound, "Fail to get info from database: "+err.Error(), "text/plain")
+		return
+	}
+
+	var find_chirp Chirp
+
+	find_chirp.ID = chirp.ID
+	find_chirp.CreatedAt = chirp.CreatedAt
+	find_chirp.UpdatedAt = chirp.UpdatedAt
+	find_chirp.Body = chirp.Body
+	find_chirp.User_id = chirp.ID
+
+	respondWithJSON(w, http.StatusOK, find_chirp)
 }
 
 func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
